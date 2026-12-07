@@ -17,15 +17,25 @@ type With<T, N extends string, V> = Simplify<Omit<T, N> & Record<N, V>>;
 // lets the options be read back out of a type, since inferring them from Config<T> picks up the class too
 declare const OPTIONS: unique symbol;
 type ExistingSubconfig<T, N extends string> = N extends keyof T ? T[N] extends { readonly [OPTIONS]: infer S extends object } ? S : object : object;
+// the top level config, which is the config itself at the top level
+type RootOf<Self, Root> = Root extends null ? Self : Root;
+type ObjectKey = "constructor" | "hasOwnProperty" | "isPrototypeOf" | "propertyIsEnumerable" | "toLocaleString" | "toString" | "valueOf";
+/** Names options can't have, since the builder uses them */
+export type ReservedName = Exclude<keyof ConfigBuilder, symbol> | ObjectKey;
+// never for reserved names, so using one is a type error
+type ValidName<N extends string> = N extends ReservedName ? never : unknown;
 
 /** A builder with its options on it, like `config.port` */
-export type Config<T extends object = object> = ConfigBuilder<T> & Readonly<T>;
+export type Config<T extends object = object, Root extends object | null = null> = ConfigBuilder<T, Root> & Readonly<T>;
 
-export interface OptionSettings<C, K extends OptionType, R, D, E extends boolean> {
+export interface OptionSettings<C, Root, K extends OptionType, R, D, E extends boolean> {
     /** Used when the variable is blank, instead of treating it as unset */
     blank?: boolean;
-    /** Used when the variable isn't set. A function is called with the config each time the option is read */
-    default?: D | ((config: C) => D);
+    /**
+     * Used when the variable isn't set. A function is called each time the option is read, with the config it's in,
+     * and the top level config (the same one, outside of subconfigs)
+     */
+    default?: D | ((config: C, root: Root) => D);
     /** Read from the environment. Off means the option only ever has its default */
     env?: E;
     /** Read from the file at `<KEY>_FILE` when `<KEY>` isn't set */
@@ -98,10 +108,11 @@ export function isBlank(value: unknown): boolean {
     return value === null || value === undefined || (typeof value === "string" && value.trim() === "") || (Array.isArray(value) && value.length === 0);
 }
 
-export default class ConfigBuilder<T extends object = object> {
+export default class ConfigBuilder<T extends object = object, Root extends object | null = null> {
     #env: Env;
     #onUnusedEnv: ((name: string, value: string) => void) | null = null;
     #options = new Map<string, Option>();
+    #root: ConfigBuilder | null = null;
     #subconfigs = new Map<string, ConfigBuilder>();
     declare readonly [OPTIONS]: T;
     readonly prefix: string;
@@ -120,6 +131,20 @@ export default class ConfigBuilder<T extends object = object> {
     #checkName(name: string): void {
         if (!/^[A-Za-z]\w*$/.test(name)) throw new ConfigError(`Invalid option name: ${name}`);
         if (name in this && !this.#options.has(name) && !this.#subconfigs.has(name)) throw new ConfigError(`Option name is reserved: ${name}`);
+    }
+
+    // subconfigs keep pointing at the top level config they're copied under
+    #copy(prefix: string, root: ConfigBuilder | null): ConfigBuilder {
+        const copy = new ConfigBuilder(prefix, { env: this.#env });
+        copy.#onUnusedEnv = this.#onUnusedEnv;
+        copy.#root = root;
+        for (const option of this.#options.values()) {
+            copy.#define({ ...option, key: copy.envKey(option.name) });
+        }
+        for (const [name, sub] of this.#subconfigs) {
+            copy.#attach(name, sub.#copy(copy.envKey(name), root ?? copy));
+        }
+        return copy;
     }
 
     #define(option: Option): void {
@@ -181,9 +206,14 @@ export default class ConfigBuilder<T extends object = object> {
         if (value !== undefined && !option.blank && value.trim() === "") value = undefined;
         if (value === undefined) {
             if (!option.hasDefault) throw new ConfigNotSetError(option.name, option.key);
-            return typeof option.default === "function" ? (option.default as (config: this) => unknown)(this) : option.default;
+            return typeof option.default === "function" ? (option.default as (config: unknown, root: unknown) => unknown)(this, this.#root ?? this) : option.default;
         }
-        return option.revive ? option.revive(value) : revivers[option.type](value, option.key);
+        if (option.revive === undefined) return revivers[option.type](value, option.key);
+        try {
+            return option.revive(value);
+        } catch (err) {
+            throw new ConfigError(`${option.key}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+        }
     }
 
     checkUnusedEnv(): void {
@@ -194,23 +224,15 @@ export default class ConfigBuilder<T extends object = object> {
     }
 
     /** Copies the options to a new builder, for another prefix */
-    clone(prefix = this.prefix): Config<T> {
-        const copy = new ConfigBuilder(prefix, { env: this.#env });
-        copy.#onUnusedEnv = this.#onUnusedEnv;
-        for (const option of this.#options.values()) {
-            copy.#define({ ...option, key: `${prefix}_${envName(option.name)}` });
-        }
-        for (const [name, sub] of this.#subconfigs) {
-            copy.#attach(name, sub.clone(`${prefix}_${envName(name)}`));
-        }
-        return copy as Config<T>;
+    clone(prefix = this.prefix): Config<T, Root> {
+        return this.#copy(prefix, this.#root) as Config<T, Root>;
     }
 
     /** Adds an option read from `<PREFIX>_<NAME>`. Adding one that exists replaces it */
-    config<N extends string, K extends OptionType = "string", R = Revived[K], D = never, E extends boolean = true>(name: N, settings: OptionSettings<Config<T>, K, R, D, E> = {}): Config<With<T, N, E extends false ? D : R | D>> {
+    config<N extends string, K extends OptionType = "string", R = Revived[K], D = never, E extends boolean = true>(name: N & ValidName<N>, settings: OptionSettings<Config<T, Root>, RootOf<Config<T, Root>, Root>, K, R, D, E> = {}): Config<With<T, N, E extends false ? D : R | D>, Root> {
         this.#define({
             name,
-            key: this.key(name),
+            key: this.envKey(name),
             type: settings.type ?? "string",
             revive: settings.revive,
             default: settings.default,
@@ -232,7 +254,7 @@ export default class ConfigBuilder<T extends object = object> {
     }
 
     /** The variable an option is read from */
-    key(name: string): string {
+    envKey(name: string): string {
         return `${this.prefix}_${envName(name)}`;
     }
 
@@ -254,7 +276,7 @@ export default class ConfigBuilder<T extends object = object> {
         });
     }
 
-    remove<N extends keyof T & string>(name: N): Config<Simplify<Omit<T, N>>> {
+    remove<N extends keyof T & string>(name: N): Config<Simplify<Omit<T, N>>, Root> {
         this.#options.delete(name);
         this.#subconfigs.delete(name);
         Reflect.deleteProperty(this, name);
@@ -262,10 +284,11 @@ export default class ConfigBuilder<T extends object = object> {
     }
 
     /** A group of options read from `<PREFIX>_<NAME>_<OPTION>`. Using a name again adds to the same group */
-    subconfig<N extends string, S extends object>(name: N, build: (sub: Config<ExistingSubconfig<T, N>>) => { readonly [OPTIONS]: S }): Config<With<T, N, Config<S>>> {
+    subconfig<N extends string, S extends object>(name: N & ValidName<N>, build: (sub: Config<ExistingSubconfig<T, N>, RootOf<Config<T, Root>, Root>>) => { readonly [OPTIONS]: S }): Config<With<T, N, Config<S, RootOf<Config<T, Root>, Root>>>, Root> {
         let sub = this.#subconfigs.get(name);
         if (sub === undefined) {
-            sub = new ConfigBuilder(this.key(name), { env: this.#env });
+            sub = new ConfigBuilder(this.envKey(name), { env: this.#env });
+            sub.#root = this.#root ?? this;
             this.#attach(name, sub);
         }
         build(sub as never);

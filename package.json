@@ -1,6 +1,6 @@
 {
   "name": "@yiffy/config",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Typed config from environment variables and Docker secrets, like the yiffspace-config gem",
   "license": "MIT",
   "author": "Donovan_DMC <hewwo@yiff.rocks>",

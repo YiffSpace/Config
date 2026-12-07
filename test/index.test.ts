@@ -32,7 +32,7 @@ void describe("reading", () => {
     void it("reads strings from <PREFIX>_<NAME>", () => {
         const config = build({ TEST_API_URL: "https://maid.gay" }).config("apiURL");
         assert.equal(config.apiURL, "https://maid.gay");
-        assert.equal(config.key("apiURL"), "TEST_API_URL");
+        assert.equal(config.envKey("apiURL"), "TEST_API_URL");
     });
 
     void it("throws ConfigNotSetError for unset options without a default", () => {
@@ -102,6 +102,20 @@ void describe("types", () => {
         const mode: "beta" | "prod" = config.mode;
         assert.equal(mode, "beta");
     });
+
+    void it("names the variable when revive throws", () => {
+        const config = build({ TEST_HOOK: "nope" }).config("hook", { revive: (v): URL => {
+            if (!URL.canParse(v)) throw new Error(`not a url: ${v}`);
+            return new URL(v);
+        } });
+        assert.throws(() => config.hook, (err: Error) => {
+            assert.ok(err instanceof ConfigError);
+            assert.equal(err.message, "TEST_HOOK: not a url: nope");
+            assert.ok(err.cause instanceof Error);
+            return true;
+        });
+        assert.throws(() => { config.ensureRequiredSet(); }, /TEST_HOOK: not a url: nope/);
+    });
 });
 
 void describe("files", () => {
@@ -152,7 +166,7 @@ void describe("subconfig", () => {
                 .subconfig("pool", pool => pool.config("max", { type: "integer" })));
         assert.equal(config.db.url, "postgres://");
         assert.equal(config.db.pool.max, 4);
-        assert.equal(config.db.key("url"), "TEST_DB_URL");
+        assert.equal(config.db.envKey("url"), "TEST_DB_URL");
     });
 
     void it("adds to the same group when used again", () => {
@@ -162,6 +176,13 @@ void describe("subconfig", () => {
         const url: string = config.db.url;
         assert.equal(url, "a");
         assert.equal(config.db.ssl, true);
+    });
+});
+
+void describe("names", () => {
+    void it("allows key as an option name", () => {
+        const config = build({ TEST_ENCRYPTION_KEY: "secret" }).subconfig("encryption", e => e.config("key"));
+        assert.equal(config.encryption.key, "secret");
     });
 });
 
@@ -178,8 +199,12 @@ void describe("changing options", () => {
     });
 
     void it("refuses reserved and invalid names", () => {
+        // @ts-expect-error reserved names are a type error too
         assert.throws(() => build({}).config("present"), /reserved: present/);
-        assert.throws(() => build({}).config("prefix"), /reserved: prefix/);
+        // @ts-expect-error reserved subconfig name
+        assert.throws(() => build({}).subconfig("prefix", sub => sub), /reserved: prefix/);
+        // @ts-expect-error from Object.prototype
+        assert.throws(() => build({}).config("toString"), /reserved: toString/);
         assert.throws(() => build({}).config("1abc"), /Invalid option name/);
     });
 
@@ -226,6 +251,31 @@ void describe("unused variables", () => {
         });
         config.checkUnusedEnv();
         assert.deepEqual(seen, [["TEST_TYPO", "x"]]);
+    });
+});
+
+void describe("root", () => {
+    void it("passes the top level config to defaults in subconfigs", () => {
+        const config = build({ TEST_DEVELOPMENT: "false", TEST_API_PORT: "9000" })
+            .config("development", { type: "boolean", default: true })
+            .subconfig("api", api => api
+                .config("port", { type: "integer", default: 8080 })
+                .config("url", { default: (c, root) => root.development ? `http://localhost:${c.port}` : "https://example.com" })
+                .subconfig("docs", docs => docs.config("url", { default: (_, root) => root.development ? "local" : "remote" })));
+        assert.equal(config.api.url, "https://example.com");
+        assert.equal(config.api.docs.url, "remote");
+    });
+
+    void it("passes the config itself at the top level", () => {
+        const config = build({}).config("a", { default: "a" }).config("b", { default: (c, root) => `${c.a}${root.a}` });
+        assert.equal(config.b, "aa");
+    });
+
+    void it("points clones at the new top level config", () => {
+        const env: Env = { TEST_NAME: "test", OTHER_NAME: "other" };
+        const base = build(env).config("name").subconfig("sub", sub => sub.config("name", { default: (_, root) => root.name }));
+        assert.equal(base.clone("OTHER").sub.name, "other");
+        assert.equal(base.sub.name, "test");
     });
 });
 
